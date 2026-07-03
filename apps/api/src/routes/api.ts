@@ -32,6 +32,7 @@ import { getAccount, getAccountsMap } from '../config/accounts';
 import { getIgProfile, getEffectiveIgProfile } from '../config/igProfile';
 import { getIgRiskSummary } from '../config/igRisk';
 import { getActionSummary, listActionLogs, logAction } from '../services/actionLog';
+import { ActionLogStatus } from '../models/ActionLog';
 import { AdminLogLevel, listAdminErrors, listAdminLogs } from '../services/adminLogs';
 import {
   createWebhook,
@@ -240,6 +241,12 @@ const apiEndpoints = [
     description: 'Export logs as CSV/JSON',
   },
   { method: 'GET', path: '/api/actions/stats', auth: true, description: 'Get action statistics' },
+  {
+    method: 'GET',
+    path: '/api/actions/unified',
+    auth: true,
+    description: 'Merged, paginated IG + Twitter action log with a consistent shape',
+  },
   {
     method: 'DELETE',
     path: '/api/actions/cleanup',
@@ -1249,6 +1256,120 @@ router.get('/actions/summary', async (req: Request, res: Response) => {
   } catch (error) {
     logger.error('Actions summary error:', error);
     return res.status(500).json({ error: 'Failed to load action summary' });
+  }
+});
+
+/**
+ * GET /api/actions/unified
+ * Returns a merged, paginated action log from Instagram and Twitter sources
+ * in a single consistent JSON schema.
+ *
+ * Query params:
+ *   limit   — page size (default 20, max 100)
+ *   offset  — page offset (default 0)
+ *   account — optional account filter
+ *   status  — optional status filter ("success" | "error")
+ *   sort    — "asc" | "desc" (default "desc")
+ *
+ * Each item shape: { platform, action, timestamp, status, metadata }
+ */
+type UnifiedAction = {
+  platform: string;
+  action: string;
+  timestamp: string;
+  status: ActionLogStatus;
+  metadata: Record<string, unknown>;
+};
+
+router.get('/actions/unified', async (req: Request, res: Response) => {
+  try {
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const rawOffset = Number(req.query.offset);
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+    const account = typeof req.query.account === 'string' ? req.query.account : undefined;
+    const status =
+      req.query.status === 'success' || req.query.status === 'error'
+        ? (req.query.status as ActionLogStatus)
+        : undefined;
+    const sort = req.query.sort === 'asc' ? 'asc' : 'desc';
+
+    // Fetch a generous window from each platform in parallel, then merge
+    // client-side. We over-fetch (limit * 2 per platform) so that after
+    // merging + sorting + pagination the caller still gets a full page in
+    // the common case.
+    const fetchLimit = Math.min(limit * 2, 100);
+
+    const [igResult, twitterResult] = await Promise.all([
+      listActionLogs({
+        limit: fetchLimit,
+        offset: 0,
+        platform: 'instagram',
+        account,
+        status,
+        sort,
+      }),
+      listActionLogs({
+        limit: fetchLimit,
+        offset: 0,
+        platform: 'twitter',
+        account,
+        status,
+        sort,
+      }),
+    ]);
+
+    const toUnified = (record: {
+      platform: string;
+      action: string;
+      status: ActionLogStatus;
+      account: string;
+      username?: string;
+      error?: string;
+      details?: Record<string, unknown>;
+      createdAt: string;
+      id: string;
+    }): UnifiedAction => ({
+      platform: record.platform,
+      action: record.action,
+      timestamp: record.createdAt,
+      status: record.status,
+      metadata: {
+        id: record.id,
+        account: record.account,
+        username: record.username,
+        error: record.error,
+        details: record.details,
+      },
+    });
+
+    const merged: UnifiedAction[] = [
+      ...igResult.actions.map(toUnified),
+      ...twitterResult.actions.map(toUnified),
+    ];
+
+    // Sort by timestamp (default newest first)
+    merged.sort((a, b) =>
+      sort === 'asc'
+        ? a.timestamp.localeCompare(b.timestamp)
+        : b.timestamp.localeCompare(a.timestamp),
+    );
+
+    const total = merged.length;
+    const paged = merged.slice(offset, offset + limit);
+
+    return res.json({
+      actions: paged,
+      pagination: {
+        total,
+        limit,
+        offset,
+        hasMore: offset + paged.length < total,
+      },
+    });
+  } catch (error) {
+    logger.error('Unified actions error:', error);
+    return res.status(500).json({ error: 'Failed to load unified action log' });
   }
 });
 

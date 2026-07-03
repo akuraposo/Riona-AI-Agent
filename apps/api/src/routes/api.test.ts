@@ -26,7 +26,7 @@ jest.mock('../client/Instagram', () => ({
 jest.mock('../services/actionLog', () => ({
   logAction: jest.fn().mockResolvedValue(undefined),
   getActionSummary: jest.fn().mockResolvedValue({}),
-  listActionLogs: jest.fn().mockResolvedValue([]),
+  listActionLogs: jest.fn().mockResolvedValue({ actions: [], pagination: { total: 0, limit: 20, offset: 0, hasMore: false } }),
 }));
 
 jest.mock('../services/metrics', () => ({
@@ -153,6 +153,133 @@ describe('API routes', () => {
       expect(res.status).toBe(200);
       expect(res.body.username).toBe('testuser');
       expect(res.body.account).toBe('default');
+    });
+  });
+
+  describe('GET /api/actions/unified', () => {
+    const token = signToken({ username: 'testuser', account: 'default' });
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { listActionLogs } = require('../services/actionLog');
+
+    beforeEach(() => {
+      (listActionLogs as jest.Mock).mockReset();
+    });
+
+    test('responds with 401 without authentication', async () => {
+      const res = await request(app).get('/api/actions/unified');
+      expect(res.status).toBe(401);
+    });
+
+    test('returns a merged, paginated IG + Twitter action log', async () => {
+      // Return different datasets depending on the platform filter argument.
+      (listActionLogs as jest.Mock).mockImplementation((opts: { platform?: string }) => {
+        if (opts?.platform === 'instagram') {
+          return {
+            actions: [
+              {
+                id: 'ig-1',
+                platform: 'instagram',
+                action: 'like',
+                account: 'default',
+                username: 'ig_user',
+                status: 'success',
+                createdAt: '2026-07-01T10:00:00.000Z',
+                details: { target: 'post_123' },
+              },
+            ],
+            pagination: { total: 1, limit: 40, offset: 0, hasMore: false },
+          };
+        }
+        if (opts?.platform === 'twitter') {
+          return {
+            actions: [
+              {
+                id: 'tw-1',
+                platform: 'twitter',
+                action: 'tweet',
+                account: 'default',
+                username: 'tw_user',
+                status: 'success',
+                createdAt: '2026-07-01T11:00:00.000Z',
+                details: { tweetId: '999' },
+              },
+            ],
+            pagination: { total: 1, limit: 40, offset: 0, hasMore: false },
+          };
+        }
+        return { actions: [], pagination: { total: 0, limit: 20, offset: 0, hasMore: false } };
+      });
+
+      const res = await request(app)
+        .get('/api/actions/unified')
+        .set('Cookie', `token=${token}`);
+
+      expect(res.status).toBe(200);
+      expect(Array.isArray(res.body.actions)).toBe(true);
+      expect(res.body.actions).toHaveLength(2);
+      // Twitter (11:00) should sort before Instagram (10:00) in desc order
+      expect(res.body.actions[0].platform).toBe('twitter');
+      expect(res.body.actions[1].platform).toBe('instagram');
+
+      // Every item has the consistent unified shape
+      for (const item of res.body.actions) {
+        expect(item).toEqual(
+          expect.objectContaining({
+            platform: expect.any(String),
+            action: expect.any(String),
+            timestamp: expect.any(String),
+            status: expect.any(String),
+            metadata: expect.any(Object),
+          }),
+        );
+        // metadata should carry the original id + details
+        expect(item.metadata.id).toBeDefined();
+      }
+
+      // Pagination metadata is present
+      expect(res.body.pagination).toMatchObject({
+        total: 2,
+        limit: 20,
+        offset: 0,
+        hasMore: false,
+      });
+    });
+
+    test('honours limit and offset pagination params', async () => {
+      (listActionLogs as jest.Mock).mockImplementation((opts: { platform?: string }) => {
+        if (opts?.platform === 'instagram') {
+          return {
+            actions: [
+              { id: 'ig-1', platform: 'instagram', action: 'like', account: 'default', status: 'success', createdAt: '2026-07-01T10:00:00.000Z' },
+              { id: 'ig-2', platform: 'instagram', action: 'dm', account: 'default', status: 'success', createdAt: '2026-07-01T09:00:00.000Z' },
+            ],
+            pagination: { total: 2, limit: 40, offset: 0, hasMore: false },
+          };
+        }
+        return { actions: [], pagination: { total: 0, limit: 40, offset: 0, hasMore: false } };
+      });
+
+      const res = await request(app)
+        .get('/api/actions/unified?limit=1&offset=1')
+        .set('Cookie', `token=${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.actions).toHaveLength(1);
+      expect(res.body.pagination).toMatchObject({
+        total: 2,
+        limit: 1,
+        offset: 1,
+        hasMore: false,
+      });
+    });
+
+    test('returns 500 when the action log service throws', async () => {
+      (listActionLogs as jest.Mock).mockRejectedValue(new Error('boom'));
+      const res = await request(app)
+        .get('/api/actions/unified')
+        .set('Cookie', `token=${token}`);
+      expect(res.status).toBe(500);
+      expect(res.body.error).toMatch(/unified action log/i);
     });
   });
 });
